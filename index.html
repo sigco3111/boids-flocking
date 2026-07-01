@@ -319,6 +319,18 @@ class Boid {
 }
 
 
+// Scalar speed — magnitude of the velocity vector. The renderer maps
+// this to globalAlpha so boids at high speed display with high alpha
+// (POP) and boids at rest display with low alpha (FADE) — gives an
+// "energy" reading at a glance. Defined directly on Boid.prototype
+// (rather than as a class method) so the renderer can verify the
+// prototype slot exists, and so the call-site reads the same property
+// regardless of how it is reached (b.speed() === Boid.prototype.speed).
+Boid.prototype.speed = function () {
+  return Math.hypot(this.vx, this.vy);
+};
+
+
 // =====================================================================
 // FlockSim — owns the boid array, the spatial hash, and the per-frame
 // step() pipeline. draw() is a separate phase so callers can compose
@@ -579,6 +591,9 @@ function loopTick() {
     ctx.save();
     ctx.translate(b.x, b.y);
     ctx.rotate(b.heading());
+    // Speed → alpha: fast boids POP (full alpha), resting boids FADE.
+    // globalAlpha inside save/restore prevents bleeding into next boid.
+    ctx.globalAlpha = 0.45 + 0.55 * Math.min(1, b.speed() / MAX_SPEED);
     ctx.drawImage(
       sprites[b.hueIdx],
       -TRIANGLE_SIZE, -TRIANGLE_SIZE,
