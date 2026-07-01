@@ -716,6 +716,12 @@ const sprites = buildBodies();
 // Hoisted — avoids re-parsing the rgba string every frame.
 const FILL_STYLE = 'rgba(5, 6, 16, ' + TRAIL_FADE_ALPHA + ')';
 
+// Render-side constants — predators render 1.4× larger than prey so
+// the two species are distinguishable by silhouette at a glance.
+// Hoisted out of loopTick() so the draw loop stays short.
+const PREDATOR_SCALE = 1.4;
+const PREDATOR_HALF  = TRIANGLE_SIZE * PREDATOR_SCALE;
+
 function resize() {
   const newW = window.innerWidth;
   const newH = window.innerHeight;
@@ -824,6 +830,30 @@ function loop() {
   }
 }
 
+// Shared boid renderer — feeds Stage A (crisp body to main) and
+// Stage B (silhouette to FBO) so the two passes stay pixel-for-pixel
+// identical; only the destination context differs. The original
+// source-over + globalAlpha + save/restore trio is preserved so the
+// crisp triangles render exactly as before the bloom change.
+function drawBoidsToCtx(targetCtx, boids) {
+  targetCtx.globalCompositeOperation = 'source-over';
+  for (let i = 0; i < boids.length; i++) {
+    const b = boids[i];
+    const half = b.predator ? PREDATOR_HALF : TRIANGLE_SIZE;
+    const span = half * 2;
+    targetCtx.save();
+    targetCtx.translate(b.x, b.y);
+    targetCtx.rotate(b.heading());
+    targetCtx.globalAlpha = 0.45 + 0.55 * Math.min(1, b.speed() / MAX_SPEED);
+    targetCtx.drawImage(
+      sprites[b.hueIdx],
+      -half, -half,
+      span, span
+    );
+    targetCtx.restore();
+  }
+}
+
 function loopTick() {
   const now = performance.now();
   pushFrameSample(now);
@@ -840,33 +870,29 @@ function loopTick() {
   sim.step(mouse);
 
   // 3. draw every boid — outlined triangles whose halo is baked into
-  //    the sprite via shadowBlur.  Source-over so silhouettes always
+  //    the sprite via shadowBlur. Source-over so silhouettes always
   //    read and the palette is preserved at every cluster density.
-  //    globalAlpha is set inside save/restore so a fast-moving boid
-  //    doesn't bleed its high alpha into the next slow one.
-  // Predators draw 1.4× larger than prey so the eye distinguishes the
-  // two species by silhouette at a glance — color hue alone isn't enough
-  // at small sprite sizes against a chromatic prey palette.
-  const PREDATOR_SCALE = 1.4;
-  const SIZE_HALF_PRED = TRIANGLE_SIZE * PREDATOR_SCALE;
+  //    Speed → alpha: fast boids POP, resting boids FADE.
+  //    drawBoidsToCtx() handles the per-boid save/translate/rotate/
+  //    draw/restore loop, including predator-vs-prey sizing.
+  drawBoidsToCtx(ctx, sim.boids);
 
-  const boids = sim.boids;
-  ctx.globalCompositeOperation = 'source-over';
-  for (let i = 0; i < boids.length; i++) {
-    const b = boids[i];
-    const half = b.predator ? SIZE_HALF_PRED : TRIANGLE_SIZE;
-    const span = half * 2;
-    ctx.save();
-    ctx.translate(b.x, b.y);
-    ctx.rotate(b.heading());
-    ctx.globalAlpha = 0.45 + 0.55 * Math.min(1, b.speed() / MAX_SPEED);
-    ctx.drawImage(
-      sprites[b.hueIdx],
-      -half, -half,
-      span, span
-    );
-    ctx.restore();
-  }
+  // 4. Vignette — pure-black radial darkening so the bright bloom at the
+  //    canvas center reads as "lit from within". Using bg-color (5,6,16)
+  //    here would add nothing visible (the fill color already matches
+  //    the canvas midtones); black is the only choice that actually
+  //    punches down the bloom + trail mosaic in the corners.
+  //    Inner radius shrunk to ~22% of min(W,H) and outer stops pushed
+  //    hard so the darkening reads as a clear spotlight framing.
+  const vGrad = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.22,
+                                        W / 2, H / 2, Math.max(W, H) * 0.85);
+  vGrad.addColorStop(0,    'rgba(0, 0, 0, 0)');
+  vGrad.addColorStop(0.35, 'rgba(0, 0, 0, 0.30)');
+  vGrad.addColorStop(0.65, 'rgba(0, 0, 0, 0.70)');
+  vGrad.addColorStop(0.85, 'rgba(0, 0, 0, 0.92)');
+  vGrad.addColorStop(1,    'rgba(0, 0, 0, 0.97)');
+  ctx.fillStyle = vGrad;
+  ctx.fillRect(0, 0, W, H);
 }
 loop();
 </script>
