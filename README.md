@@ -34,7 +34,7 @@ Implementation Advice: Use HTML5 Canvas or Three.js. Implement the three core Bo
 | **AI 도구** | OpenCode CLI |
 | **모델** | `MiniMax-M3` |
 | **입력 방식** | 위 프롬프트 1-shot |
-| **방식** | 단일 HTML + ESM CDN 인라인 임포트 (예정) |
+| **방식** | 단일 HTML + 모든 JS/CSS 인라인 (외부 의존성 0) |
 
 ---
 
