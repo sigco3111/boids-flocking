@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>Boids Flocking — Craig Reynolds 1986</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100vh;
+    overflow: hidden;
+  }
+  body {
+    background: #050610;
+    display: grid;
+    place-items: center;
+    cursor: crosshair;
+  }
+  /* hide scrollbars across browsers */
+  body::-webkit-scrollbar { display: none; }
+  body {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  canvas {
+    display: block;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+'use strict';
+
+/* =====================================================================
+   Craig Reynolds' Boids (1986) — single-file implementation.
+   ----------------------------------------------------------------------
+   Three classic steering rules:
+     1. Separation — push away from neighbors that are too close
+     2. Alignment  — match average heading of neighbors
+     3. Cohesion   — steer toward the average position of neighbors
+   Plus a fourth rule:
+     4. Flee       — repel from the mouse cursor with smoothstep falloff
+   Performance: Spatial Hash Grid reduces the per-frame neighbor scan
+   from O(N^2) to roughly O(N) by bucketing boids into cells of size
+   NEIGHBOR_RADIUS and only scanning the 3x3 cells around each boid.
+   No external dependencies — everything is inlined in this one file.
+   ===================================================================== */
+
+// ---- top-of-file tuning constants -----------------------------------
+const BOID_COUNT        = 320;   // flock size — fewer boids lets the flock spread across the canvas instead of congealing
+const NEIGHBOR_RADIUS   = 65;    // alignment + cohesion perception
+const SEPARATION_RADIUS = 24;    // personal-space bubble
+const MOUSE_FLEE_RADIUS = 150;   // predator zone around the cursor
+const MAX_SPEED         = 4.6;   // px per frame velocity cap
+const MAX_FORCE         = 0.13;  // steering acceleration cap (Reynolds)
+const W_SEP             = 1.6;   // separation weight
+const W_ALI             = 0.95;  // alignment  weight
+const W_COH             = 0.25;  // cohesion   weight (low → distributed "school", not congealed balls)
+const W_WANDER          = 0.30;  // per-boid random walk → prevents mega-clusters, keeps canvas covered
+const W_FLEE            = 5.5;   // flee-from-mouse weight (lifted → violent scattering)
+const TRIANGLE_SIZE     = 13;    // half-extent of the rendered body sprite
+const TRAIL_FADE_ALPHA  = 0.12;  // trail persistence per frame (0..1) — enough to read motion, not enough to smear bodies
+const HUE_VARIANTS      = 8;     // distinct hue bands in the palette
+const SPRITE_SIZE       = 48;    // offscreen canvas size per variant
+
+// 8-entry palette — warm/cool mix for "organic life" visual feel
+const PALETTE = [
+  '#5dffd5', // 0 cyan
+  '#6dffba', // 1 mint
+  '#b8ff5d', // 2 lime
+  '#ffe066', // 3 gold
+  '#ff8c5d', // 4 peach
+  '#ff5d8c', // 5 pink
+  '#c65dff', // 6 magenta
+  '#5d9cff', // 7 indigo
+];
+
+
+// =====================================================================
+// SpatialHash — uniform-grid bucket map with toroidal neighbor lookup.
+// cellSize is set to NEIGHBOR_RADIUS, so a 3x3 lookup around a boid's
+// cell guarantees coverage of every possible neighbor within range.
+// On a toroidal wrap, neighbor cell indices wrap via modulo so boids
+// near one edge correctly see boids near the opposite edge.
+// =====================================================================
+class SpatialHash {
+  constructor(cellSize, worldW, worldH) {
+    this.cs  = cellSize;
+    this.nx  = Math.max(1, Math.ceil(worldW  / cellSize));
+    this.ny  = Math.max(1, Math.ceil(worldH  / cellSize));
+    this.map = new Map();
+  }
+
+  // Called on viewport resize: update grid dims so toroidal neighbor
+  // indices wrap against the new bounds without re-bucket-clearing
+  // every boid's position.
+  resize(worldW, worldH) {
+    this.nx = Math.max(1, Math.ceil(worldW  / this.cs));
+    this.ny = Math.max(1, Math.ceil(worldH  / this.cs));
+  }
+
+  clear() {
+    this.map.clear();
+  }
+
+  insert(boid) {
+    const cs = this.cs;
+    const cx = Math.floor(boid.x / cs);
+    const cy = Math.floor(boid.y / cs);
+    // Cell coords are wrapped into the grid so a boid exactly on the
+    // world boundary still lands in a valid bucket.
+    const wx = ((cx % this.nx) + this.nx) % this.nx;
+    const wy = ((cy % this.ny) + this.ny) % this.ny;
+    const key = wx + ',' + wy;
+    let bucket = this.map.get(key);
+    if (!bucket) {
+      bucket = [];
+      this.map.set(key, bucket);
+    }
+    bucket.push(boid);
+  }
+
+  // Visit every boid in the 3x3 cells around `boid`. Cell indices
+  // wrap modulo (nx, ny) so a boid at the right edge sees boids at
+  // the left edge across the toroidal world boundary. The caller is
+  // responsible for skipping self by id.
+  forEachNeighbor(boid, cb) {
+    const cs = this.cs;
+    const cx = Math.floor(boid.x / cs);
+    const cy = Math.floor(boid.y / cs);
+    const nx = this.nx;
+    const ny = this.ny;
+    for (let dx = -1; dx <= 1; dx++) {
+      const wx = ((cx + dx) % nx + nx) % nx;
+      for (let dy = -1; dy <= 1; dy++) {
+        const wy = ((cy + dy) % ny + ny) % ny;
+        const key   = wx + ',' + wy;
+        const bucket = this.map.get(key);
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const other = bucket[i];
+          if (other.id !== boid.id) cb(other);
+        }
+      }
+    }
+  }
+}
+
+
+// =====================================================================
+// Boid — one agent. Position/velocity are stored as scalar components
+// (vx, vy) to keep steering math tight and avoid per-frame Vec2 allocs.
+// =====================================================================
+class Boid {
+  constructor(id, x, y, hueIdx) {
+    this.id     = id;
+    this.x      = x;
+    this.y      = y;
+    this.hueIdx = hueIdx;
+    // Per-boid wander state: a target heading that drifts each step.
+    // This breaks up mega-clusters that pure cohesion produces and
+    // keeps the flock distributed across the canvas.
+    this.wanderTheta = Math.random() * Math.PI * 2;
+
+    // random initial velocity: uniform angle, 50-100% of MAX_SPEED
+    const angle  = Math.random() * Math.PI * 2;
+    const speed  = (0.5 + Math.random() * 0.5) * MAX_SPEED;
+    this.vx      = Math.cos(angle) * speed;
+    this.vy      = Math.sin(angle) * speed;
+  }
+
+  // heading in radians — velocity direction measured from +x axis.
+  heading() {
+    return Math.atan2(this.vy, this.vx);
+  }
+
+  // integrate velocity into position.
+  update() {
+    this.x += this.vx;
+    this.y += this.vy;
+  }
+
+  // toroidal wrap at the viewport edge. Velocity is preserved so the
+  // boid continues moving in the same world-direction.
+  wrap(W, H) {
+    this.x = (this.x + W) % W;
+    this.y = (this.y + H) % H;
+  }
+
+  // Core Reynolds steering. The combined weighted force is normalized
+  // to MAX_FORCE (steering acceleration cap) BEFORE being added to
+  // velocity; velocity is then capped to MAX_SPEED. This is the
+  // canonical Reynolds ordering — force cap on the *steering*, not
+  // the velocity, gives the characteristic smooth turning behavior.
+  applySteering(neighbors, mouse) {
+    // accumulators for the three classic flocking terms
+    let sepX = 0, sepY = 0;          // separation push
+    let aliX = 0, aliY = 0, aliN = 0; // alignment sum + count
+    let cohX = 0, cohY = 0, cohN = 0; // cohesion   sum + count
+
+    // Single neighbor scan feeds separation, alignment, cohesion.
+    for (let i = 0; i < neighbors.length; i++) {
+      const nb   = neighbors[i];
+      const dx   = this.x - nb.x;
+      const dy   = this.y - nb.y;
+      const dSq  = dx * dx + dy * dy;
+      if (dSq === 0) continue;             // coincident — skip noise
+      const d    = Math.sqrt(dSq);
+
+      // Separation: weighted unit away-vector, (1 - d/R).
+      if (d < SEPARATION_RADIUS) {
+        const w = 1 - d / SEPARATION_RADIUS;
+        sepX  += (dx / d) * w;
+        sepY  += (dy / d) * w;
+      }
+
+      // Alignment + Cohesion share the larger NEIGHBOR_RADIUS.
+      if (d < NEIGHBOR_RADIUS) {
+        aliX += nb.vx;
+        aliY += nb.vy;
+        aliN += 1;
+        cohX += nb.x;
+        cohY += nb.y;
+        cohN += 1;
+      }
+    }
+
+    // steering accumulator
+    let steerX = 0;
+    let steerY = 0;
+
+    // Separation — direct weighted push.
+    steerX += sepX * W_SEP;
+    steerY += sepY * W_SEP;
+
+    // Alignment — Reynolds steer:
+    //   desired = normalize(avgVel) * MAX_SPEED
+    //   steer  += (desired - thisVel) * W_ALI
+    if (aliN > 0) {
+      const avgVx  = aliX / aliN;
+      const avgVy  = aliY / aliN;
+      const avgMag = Math.sqrt(avgVx * avgVx + avgVy * avgVy);
+      if (avgMag > 0) {
+        const desX  = (avgVx / avgMag) * MAX_SPEED;
+        const desY  = (avgVy / avgMag) * MAX_SPEED;
+        steerX     += (desX - this.vx) * W_ALI;
+        steerY     += (desY - this.vy) * W_ALI;
+      }
+    }
+
+    // Cohesion — Reynolds steer toward the centroid of neighbors.
+    if (cohN > 0) {
+      const avgX  = cohX / cohN;
+      const avgY  = cohY / cohN;
+      const dx    = avgX - this.x;
+      const dy    = avgY - this.y;
+      const d     = Math.sqrt(dx * dx + dy * dy);
+      if (d > 0) {
+        const desX  = (dx / d) * MAX_SPEED;
+        const desY  = (dy / d) * MAX_SPEED;
+        steerX     += (desX - this.vx) * W_COH;
+        steerY     += (desY - this.vy) * W_COH;
+      }
+    }
+
+    // Flee — direct push away from the cursor, weighted by a smoothstep
+    // so the influence tapers cleanly to zero at the radius edge.
+    //   t        = 1 - dist/radius
+    //   smoothstep(t) = t*t*(3 - 2*t)
+    //   weight   = W_FLEE * smoothstep(t)
+    if (mouse) {
+      const dx        = this.x - mouse.x;
+      const dy        = this.y - mouse.y;
+      const dSq       = dx * dx + dy * dy;
+      const rSq       = MOUSE_FLEE_RADIUS * MOUSE_FLEE_RADIUS;
+      if (dSq < rSq) {
+        const d = Math.sqrt(dSq);
+        if (d > 0) {
+          const t = 1 - d / MOUSE_FLEE_RADIUS;
+          const w = W_FLEE * t * t * (3 - 2 * t);
+          steerX += (dx / d) * MAX_SPEED * w;
+          steerY += (dy / d) * MAX_SPEED * w;
+        }
+      }
+    }
+
+    // Wander — per-boid random walk so the flock explores the canvas
+    // instead of congealing into one or two mega-clusters.  We slowly
+    // drift this.wanderTheta toward the current heading ± a small
+    // random offset, then steer toward the wander heading.
+    this.wanderTheta += (Math.random() - 0.5) * 0.45;
+    const wDesX = Math.cos(this.wanderTheta) * MAX_SPEED;
+    const wDesY = Math.sin(this.wanderTheta) * MAX_SPEED;
+    steerX += (wDesX - this.vx) * W_WANDER;
+    steerY += (wDesY - this.vy) * W_WANDER;
+
+    // ---- Reynolds ordering ----
+    // 1. cap the *steering* force magnitude to MAX_FORCE.
+    const sSq  = steerX * steerX + steerY * steerY;
+    if (sSq > MAX_FORCE * MAX_FORCE) {
+      const s = Math.sqrt(sSq);
+      steerX   = (steerX / s) * MAX_FORCE;
+      steerY   = (steerY / s) * MAX_FORCE;
+    }
+
+    // 2. apply steering into velocity.
+    this.vx += steerX;
+    this.vy += steerY;
+
+    // 3. cap velocity magnitude to MAX_SPEED.
+    const vSq = this.vx * this.vx + this.vy * this.vy;
+    if (vSq > MAX_SPEED * MAX_SPEED) {
+      const v = Math.sqrt(vSq);
+      this.vx  = (this.vx / v) * MAX_SPEED;
+      this.vy  = (this.vy / v) * MAX_SPEED;
+    }
+  }
+}
+
+
+// =====================================================================
+// FlockSim — owns the boid array, the spatial hash, and the per-frame
+// step() pipeline. draw() is a separate phase so callers can compose
+// physics + render order with other draw passes if desired.
+// =====================================================================
+class FlockSim {
+  constructor(count, W, H) {
+    this.W     = W;
+    this.H     = H;
+    this.boids = [];
+    this.hash  = new SpatialHash(NEIGHBOR_RADIUS, W, H);
+
+    for (let i = 0; i < count; i++) {
+      const hueIdx = i % HUE_VARIANTS;
+      this.boids.push(new Boid(i, Math.random() * W, Math.random() * H, hueIdx));
+    }
+  }
+
+  // Resize the world without rebuilding the flock — boid velocities
+  // and relative positions are preserved across the viewport change.
+  resize(W, H) {
+    this.W = W;
+    this.H = H;
+    this.hash.resize(W, H);
+    // Any boid that ended up outside the new bounds (e.g. shrunk
+    // viewport) gets pulled inside via the same modulo used in wrap().
+    for (let i = 0; i < this.boids.length; i++) {
+      const b = this.boids[i];
+      b.x = (b.x + W) % W;
+      b.y = (b.y + H) % H;
+    }
+  }
+
+  // One physics step.
+  //   1. rebuild the spatial hash from current positions.
+  //   2. for each boid: gather neighbors, steer, integrate, wrap.
+  step(mouse) {
+    const boids = this.boids;
+    const hash  = this.hash;
+    const W     = this.W;
+    const H     = this.H;
+
+    hash.clear();
+    for (let i = 0; i < boids.length; i++) {
+      hash.insert(boids[i]);
+    }
+
+    for (let i = 0; i < boids.length; i++) {
+      const b         = boids[i];
+      const neighbors = [];
+      hash.forEachNeighbor(b, function (nb) {
+        neighbors.push(nb);
+      });
+      b.applySteering(neighbors, mouse);
+      b.update();
+      b.wrap(W, H);
+    }
+  }
+
+  // One render pass. Caller is responsible for trail-fade fillRect and
+  // globalCompositeOperation setup; this method only draws boids.
+  draw(ctx, sprites) {
+    const boids = this.boids;
+    for (let i = 0; i < boids.length; i++) {
+      const b = boids[i];
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      ctx.rotate(b.heading());
+      ctx.drawImage(
+        sprites[b.hueIdx],
+        -TRIANGLE_SIZE, -TRIANGLE_SIZE,
+        TRIANGLE_SIZE * 2, TRIANGLE_SIZE * 2
+      );
+      ctx.restore();
+    }
+  }
+}
+
+
+// =====================================================================
+// Sprite cache — eight pre-rendered offscreen canvases, one per hue.
+//
+// Design rationale (5th iteration).  All previous builds relied on
+// filled-body + additive-halo and suffered the same problem: dense
+// clusters saturated to white, killing both the triangle silhouette
+// and the palette.
+//
+// The fix: drop the additive-bloom-as-glow approach and use an
+// OUTLINED triangle with a soft halo baked into the outline via
+// shadowBlur.  The stroke keeps the triangle silhouette readable at
+// every cluster density (a stroke has high contrast against any
+// neighbor), and shadowBlur naturally creates the per-boid glow that
+// extends beyond the body — but as part of the SAME pixel that draws
+// the triangle, not as a separate additive pass.
+//
+// Each sprite has:
+//   (1) translucent inner fill (alpha 0.40) → body color hint
+//   (2) opaque-ish outline stroke (alpha 0.92) → crisp triangle silhouette
+//   (3) shadowBlur 8 → soft chromatic halo extends past the stroke
+//
+// Composite: 'source-over' only.  No 'lighter'.  No white saturation
+// is possible because the only pixels the canvas ever receives are
+// finite contributions from this per-boid sprite.
+// =====================================================================
+function hexToRgb(hex) {
+  const h = hex.replace('#', '');
+  return [
+    parseInt(h.substring(0, 2), 16),
+    parseInt(h.substring(2, 4), 16),
+    parseInt(h.substring(4, 6), 16),
+  ];
+}
+
+function buildBodies() {
+  const sprites = [];
+  for (let i = 0; i < HUE_VARIANTS; i++) {
+    const c  = document.createElement('canvas');
+    c.width  = SPRITE_SIZE;
+    c.height = SPRITE_SIZE;
+    const cx = c.getContext('2d');
+
+    const [r, g, b] = hexToRgb(PALETTE[i]);
+    const half  = SPRITE_SIZE / 2;
+    const triR  = half * 0.80;   // back-base radius
+    cx.translate(half, half);
+
+    // (1) Outer halo — radial gradient giving the boid its glow.
+    // Drawn first so it sits beneath the outline.
+    const halo = cx.createRadialGradient(0, 0, 0, 0, 0, half + 6);
+    halo.addColorStop(0,    'rgba(' + r + ',' + g + ',' + b + ', 0.55)');
+    halo.addColorStop(0.40, 'rgba(' + r + ',' + g + ',' + b + ', 0.25)');
+    halo.addColorStop(1,    'rgba(' + r + ',' + g + ',' + b + ', 0)');
+    cx.fillStyle = halo;
+    cx.fillRect(-half - 6, -half - 6, SPRITE_SIZE + 12, SPRITE_SIZE + 12);
+    cx.shadowColor = 'rgba(0, 0, 0, 0)';
+    cx.shadowBlur  = 0;
+
+    // (2) Inner fill — translucent but visible hue.
+    // Defines the body region without committing to an opaque fill.
+    cx.fillStyle = 'rgba(' + r + ',' + g + ',' + b + ', 0.70)';
+    cx.beginPath();
+    cx.moveTo( half,        0);
+    cx.lineTo(-triR,       -triR * 0.72);
+    cx.lineTo(-triR,        triR * 0.72);
+    cx.closePath();
+    cx.fill();
+
+    // (3) Outline stroke with shadowBlur → glowing silhouette.
+    // shadowColor and shadowBlur paint a chromatic halo on the canvas
+    // AT the stroke's edge, so each triangle has its own visible glow.
+    cx.shadowColor = 'rgba(' + r + ',' + g + ',' + b + ', 0.95)';
+    cx.shadowBlur  = 10;
+    cx.strokeStyle = 'rgba(' + r + ',' + g + ',' + b + ', 1.0)';
+    cx.lineWidth   = 1.6;
+    cx.lineJoin    = 'round';
+    cx.beginPath();
+    cx.moveTo( half,        0);
+    cx.lineTo(-triR,       -triR * 0.72);
+    cx.lineTo(-triR,        triR * 0.72);
+    cx.closePath();
+    cx.stroke();
+
+    cx.shadowColor = 'rgba(0, 0, 0, 0)';
+    cx.shadowBlur  = 0;
+
+    sprites.push(c);
+  }
+  return sprites;
+}
+
+
+// =====================================================================
+// Boot — wire up the canvas, build the flock, run the RAF loop.
+// =====================================================================
+const canvas = document.getElementById('stage');
+const ctx    = canvas.getContext('2d', { alpha: false });
+
+let dpr   = window.devicePixelRatio || 1;
+let W     = window.innerWidth;
+let H     = window.innerHeight;
+let mouse = null;
+let sim   = new FlockSim(BOID_COUNT, W, H);
+
+// Build once.  Single cache: outlined bodies with baked-in halo via
+// shadowBlur.  Source-over compositing is sufficient because the
+// shadow halos are part of the sprite bitmap itself.
+const sprites = buildBodies();
+// Hoisted — avoids re-parsing the rgba string every frame.
+const FILL_STYLE = 'rgba(5, 6, 16, ' + TRAIL_FADE_ALPHA + ')';
+
+function resize() {
+  const newW = window.innerWidth;
+  const newH = window.innerHeight;
+  const newDpr = window.devicePixelRatio || 1;
+
+  // Canvas backbuffer + DPR transform MUST run on every call so the
+  // initial load picks up the real viewport dims (the default 300×150
+  // is never what the user wants).
+  W   = newW;
+  H   = newH;
+  dpr = newDpr;
+  canvas.width  = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  canvas.style.width  = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // Sim bounds update only when bounds actually changed — same-viewport
+  // resize events (e.g. DPR toggling in devtools) shouldn't churn.
+  if (sim && (sim.W !== W || sim.H !== H)) {
+    sim.resize(W, H);
+  }
+}
+
+resize();
+window.addEventListener('resize', resize);
+
+// Track the cursor in canvas-local coords. offsetX/offsetY is given in
+// CSS pixels relative to the canvas, which matches our draw coordinate
+// system after the DPR setTransform above.
+canvas.addEventListener('mousemove', function (e) {
+  mouse = { x: e.offsetX, y: e.offsetY };
+});
+canvas.addEventListener('mouseleave', function () {
+  mouse = null;
+});
+
+function loop() {
+  if (!document.hidden) {
+    requestAnimationFrame(loop);
+    loopTick();
+  } else {
+    // Tab hidden: still re-arm RAF so we seamlessly resume on
+    // visibilitychange without missing the wakeup.
+    requestAnimationFrame(loop);
+  }
+}
+
+function loopTick() {
+
+  // 1. trail fade — paint a translucent background-color rect; older
+  //    frames decay by TRAIL_FADE_ALPHA per cycle, producing motion
+  //    trails. `source-over` is the default mode.
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = FILL_STYLE;
+  ctx.fillRect(0, 0, W, H);
+
+  // 2. advance physics one step.
+  sim.step(mouse);
+
+  // 3. draw every boid — outlined triangles whose halo is baked into
+  //    the sprite via shadowBlur.  Source-over so silhouettes always
+  //    read and the palette is preserved at every cluster density.
+  const boids = sim.boids;
+  ctx.globalCompositeOperation = 'source-over';
+  for (let i = 0; i < boids.length; i++) {
+    const b = boids[i];
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    ctx.rotate(b.heading());
+    ctx.drawImage(
+      sprites[b.hueIdx],
+      -TRIANGLE_SIZE, -TRIANGLE_SIZE,
+      TRIANGLE_SIZE * 2, TRIANGLE_SIZE * 2
+    );
+    ctx.restore();
+  }
+}
+loop();
+</script>
+</body>
+</html>
