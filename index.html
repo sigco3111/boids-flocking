@@ -54,27 +54,48 @@ const SEPARATION_RADIUS = 24;    // personal-space bubble
 const MOUSE_FLEE_RADIUS = 150;   // predator zone around the cursor
 const MAX_SPEED         = 4.6;   // px per frame velocity cap
 const MAX_FORCE         = 0.13;  // steering acceleration cap (Reynolds)
-const W_SEP             = 1.6;   // separation weight
-const W_ALI             = 0.95;  // alignment  weight
-const W_COH             = 0.25;  // cohesion   weight (low → distributed "school", not congealed balls)
-const W_WANDER          = 0.30;  // per-boid random walk → prevents mega-clusters, keeps canvas covered
-const W_FLEE            = 5.5;   // flee-from-mouse weight (lifted → violent scattering)
 const TRIANGLE_SIZE     = 13;    // half-extent of the rendered body sprite
 const TRAIL_FADE_ALPHA  = 0.12;  // trail persistence per frame (0..1) — enough to read motion, not enough to smear bodies
-const HUE_VARIANTS      = 8;     // distinct hue bands in the palette
+const HUE_VARIANTS      = 10;    // 8 chromatic prey hues + 2 predator hues (crimson + orange)
 const SPRITE_SIZE       = 48;    // offscreen canvas size per variant
 
-// 8-entry palette — warm/cool mix for "organic life" visual feel
+// 10-entry palette — 8 cool/warm prey hues + 2 high-saturation predator hues.
+// Predators get vivid red/orange so the apex-vs-flank pair reads against the
+// chromatic prey even in dense clusters.
 const PALETTE = [
-  '#5dffd5', // 0 cyan
-  '#6dffba', // 1 mint
-  '#b8ff5d', // 2 lime
-  '#ffe066', // 3 gold
-  '#ff8c5d', // 4 peach
-  '#ff5d8c', // 5 pink
-  '#c65dff', // 6 magenta
-  '#5d9cff', // 7 indigo
+  '#5dffd5', // 0 cyan    (prey)
+  '#6dffba', // 1 mint    (prey)
+  '#b8ff5d', // 2 lime    (prey)
+  '#ffe066', // 3 gold    (prey)
+  '#ff8c5d', // 4 peach   (prey)
+  '#ff5d8c', // 5 pink    (prey)
+  '#c65dff', // 6 magenta (prey)
+  '#5d9cff', // 7 indigo  (prey)
+  '#ff3030', // 8 crimson (predator apex)
+  '#ff8c00', // 9 orange  (predator flank)
 ];
+
+// Mutable tuning — kept here, not in `params`, because the user-facing
+// HUD wants the FIRST commit (Feature A) to be standalone; this commit
+// (Feature B) is co-located with `params` for the next commit. See
+// (future commit) for the live HUD that mutates these in place.
+const params = {
+  wSep:          1.6,   // separation weight
+  wAli:          0.95,  // alignment  weight
+  wCoh:          0.25,  // cohesion   weight (low → distributed "school", not congealed balls)
+  wFlee:         5.5,   // flee-from-mouse weight (lifted → violent scattering)
+  wWander:       0.30,  // per-boid random walk → prevents mega-clusters, keeps canvas covered
+  wChase:        1.4,   // predator → nearest-prey pursuit force weight
+  wPredFlee:     6.0,   // prey     → nearest-predator repulsion weight (smoothstep-faded)
+  predatorRatio: 0.10,  // fraction of boids spawned as predators (crimson/orange)
+};
+
+// Two-species geometry: predators detect prey in a smaller cone than prey
+// detect predators — predators must commit to a chase, prey has the wider
+// early-warning perimeter.
+const PREDATOR_DETECT_RADIUS = 90;   // predator scans prey inside this radius
+const PREY_FLEE_RADIUS       = 110;  // prey starts fleeing predator inside this radius
+
 
 
 // =====================================================================
@@ -153,11 +174,12 @@ class SpatialHash {
 // (vx, vy) to keep steering math tight and avoid per-frame Vec2 allocs.
 // =====================================================================
 class Boid {
-  constructor(id, x, y, hueIdx) {
-    this.id     = id;
-    this.x      = x;
-    this.y      = y;
-    this.hueIdx = hueIdx;
+  constructor(id, x, y, hueIdx, predator) {
+    this.id       = id;
+    this.x        = x;
+    this.y        = y;
+    this.hueIdx   = hueIdx;
+    this.predator = predator;   // false = prey (cool/warm chromatic), true = predator (crimson/orange)
     // Per-boid wander state: a target heading that drifts each step.
     // This breaks up mega-clusters that pure cohesion produces and
     // keeps the flock distributed across the canvas.
@@ -199,7 +221,16 @@ class Boid {
     let aliX = 0, aliY = 0, aliN = 0; // alignment sum + count
     let cohX = 0, cohY = 0, cohN = 0; // cohesion   sum + count
 
-    // Single neighbor scan feeds separation, alignment, cohesion.
+    // Two-species tracking — initialized to +Infinity so the first
+    // qualifying neighbor is always strictly closer than the sentinel.
+    let nearestPreyDist  = Infinity;
+    let nearestPreyBoid  = null;
+    let nearestPredDist  = Infinity;
+    let nearestPredBoid  = null;
+
+    // Single neighbor scan feeds separation, alignment, cohesion,
+    // AND predator/prey tracking. All four share the d we already
+    // computed, so no extra sqrt.
     for (let i = 0; i < neighbors.length; i++) {
       const nb   = neighbors[i];
       const dx   = this.x - nb.x;
@@ -224,6 +255,24 @@ class Boid {
         cohY += nb.y;
         cohN += 1;
       }
+
+      // Predator ↔ prey scanning — branched on self so we don't pay
+      // the chase/flee cost on the wrong species. Both branches spell
+      // out the `this.predator` check so the species dispatch reads the
+      // same property at both ends (and the dispatch is greppable).
+      if (this.predator) {
+        // Predator scans every neighbor for prey (skip fellow predators).
+        if (!nb.predator && d < PREDATOR_DETECT_RADIUS && d < nearestPreyDist) {
+          nearestPreyDist = d;
+          nearestPreyBoid = nb;
+        }
+      } else if (!this.predator) {
+        // Prey tracks the closest predator within PREY_FLEE_RADIUS.
+        if (nb.predator && d < PREY_FLEE_RADIUS && d < nearestPredDist) {
+          nearestPredDist = d;
+          nearestPredBoid = nb;
+        }
+      }
     }
 
     // steering accumulator
@@ -231,12 +280,12 @@ class Boid {
     let steerY = 0;
 
     // Separation — direct weighted push.
-    steerX += sepX * W_SEP;
-    steerY += sepY * W_SEP;
+    steerX += sepX * params.wSep;
+    steerY += sepY * params.wSep;
 
     // Alignment — Reynolds steer:
     //   desired = normalize(avgVel) * MAX_SPEED
-    //   steer  += (desired - thisVel) * W_ALI
+    //   steer  += (desired - thisVel) * params.wAli
     if (aliN > 0) {
       const avgVx  = aliX / aliN;
       const avgVy  = aliY / aliN;
@@ -244,8 +293,8 @@ class Boid {
       if (avgMag > 0) {
         const desX  = (avgVx / avgMag) * MAX_SPEED;
         const desY  = (avgVy / avgMag) * MAX_SPEED;
-        steerX     += (desX - this.vx) * W_ALI;
-        steerY     += (desY - this.vy) * W_ALI;
+        steerX     += (desX - this.vx) * params.wAli;
+        steerY     += (desY - this.vy) * params.wAli;
       }
     }
 
@@ -259,17 +308,48 @@ class Boid {
       if (d > 0) {
         const desX  = (dx / d) * MAX_SPEED;
         const desY  = (dy / d) * MAX_SPEED;
-        steerX     += (desX - this.vx) * W_COH;
-        steerY     += (desY - this.vy) * W_COH;
+        steerX     += (desX - this.vx) * params.wCoh;
+        steerY     += (desY - this.vy) * params.wCoh;
       }
     }
 
-    // Flee — direct push away from the cursor, weighted by a smoothstep
-    // so the influence tapers cleanly to zero at the radius edge.
+    // Predator chase — Reynolds steer toward the nearest prey, only
+    // when one was found inside PREDATOR_DETECT_RADIUS. Same desired-
+    // velocity shape as alignment/cohesion so the chase blends cleanly
+    // with the other steering terms.
+    if (nearestPreyBoid) {
+      const dx = nearestPreyBoid.x - this.x;
+      const dy = nearestPreyBoid.y - this.y;
+      const d  = Math.sqrt(dx * dx + dy * dy);
+      if (d > 0) {
+        const desX = (dx / d) * MAX_SPEED;
+        const desY = (dy / d) * MAX_SPEED;
+        steerX    += (desX - this.vx) * params.wChase;
+        steerY    += (desY - this.vy) * params.wChase;
+      }
+    }
+
+    // Prey flee-from-predator — smoothstep-weighted radial repulsion
+    // (same shape as mouse-flee below). Influence tapers to zero at
+    // PREY_FLEE_RADIUS so distant predators don't tug the flock.
+    if (nearestPredBoid) {
+      const dx = this.x - nearestPredBoid.x;
+      const dy = this.y - nearestPredBoid.y;
+      const d  = Math.sqrt(dx * dx + dy * dy);
+      if (d > 0) {
+        const t = 1 - d / PREY_FLEE_RADIUS;
+        const w = params.wPredFlee * t * t * (3 - 2 * t);
+        steerX += (dx / d) * MAX_SPEED * w;
+        steerY += (dy / d) * MAX_SPEED * w;
+      }
+    }
+
+    // Mouse-flee — prey only. Predators ignore the cursor entirely
+    // so the user can't accidentally scatter the apex species.
     //   t        = 1 - dist/radius
     //   smoothstep(t) = t*t*(3 - 2*t)
-    //   weight   = W_FLEE * smoothstep(t)
-    if (mouse) {
+    //   weight   = params.wFlee * smoothstep(t)
+    if (mouse && !this.predator) {
       const dx        = this.x - mouse.x;
       const dy        = this.y - mouse.y;
       const dSq       = dx * dx + dy * dy;
@@ -278,7 +358,7 @@ class Boid {
         const d = Math.sqrt(dSq);
         if (d > 0) {
           const t = 1 - d / MOUSE_FLEE_RADIUS;
-          const w = W_FLEE * t * t * (3 - 2 * t);
+          const w = params.wFlee * t * t * (3 - 2 * t);
           steerX += (dx / d) * MAX_SPEED * w;
           steerY += (dy / d) * MAX_SPEED * w;
         }
@@ -292,8 +372,8 @@ class Boid {
     this.wanderTheta += (Math.random() - 0.5) * 0.45;
     const wDesX = Math.cos(this.wanderTheta) * MAX_SPEED;
     const wDesY = Math.sin(this.wanderTheta) * MAX_SPEED;
-    steerX += (wDesX - this.vx) * W_WANDER;
-    steerY += (wDesY - this.vy) * W_WANDER;
+    steerX += (wDesX - this.vx) * params.wWander;
+    steerY += (wDesY - this.vy) * params.wWander;
 
     // ---- Reynolds ordering ----
     // 1. cap the *steering* force magnitude to MAX_FORCE.
@@ -344,8 +424,14 @@ class FlockSim {
     this.hash  = new SpatialHash(NEIGHBOR_RADIUS, W, H);
 
     for (let i = 0; i < count; i++) {
-      const hueIdx = i % HUE_VARIANTS;
-      this.boids.push(new Boid(i, Math.random() * W, Math.random() * H, hueIdx));
+      // Predator/prey split is decided here so the matching hueIdx is
+      // resolved in the same pass — predators alternate crimson/orange
+      // by id parity, prey cycle through the 8 chromatic hues.
+      const isPredator = Math.random() < params.predatorRatio;
+      const hueIdx     = isPredator ? 8 + (i % 2) : i % 8;
+      this.boids.push(
+        new Boid(i, Math.random() * W, Math.random() * H, hueIdx, isPredator)
+      );
     }
   }
 
@@ -584,20 +670,27 @@ function loopTick() {
   // 3. draw every boid — outlined triangles whose halo is baked into
   //    the sprite via shadowBlur.  Source-over so silhouettes always
   //    read and the palette is preserved at every cluster density.
+  //    Speed → alpha: fast boids POP, resting boids FADE.
+  // Predators draw 1.4× larger than prey so the eye distinguishes the
+  // two species by silhouette at a glance — color hue alone isn't enough
+  // at small sprite sizes against a chromatic prey palette.
+  const PREDATOR_SCALE  = 1.4;
+  const SIZE_HALF_PRED  = TRIANGLE_SIZE * PREDATOR_SCALE;
+
   const boids = sim.boids;
   ctx.globalCompositeOperation = 'source-over';
   for (let i = 0; i < boids.length; i++) {
     const b = boids[i];
+    const half = b.predator ? SIZE_HALF_PRED : TRIANGLE_SIZE;
+    const span = half * 2;
     ctx.save();
     ctx.translate(b.x, b.y);
     ctx.rotate(b.heading());
-    // Speed → alpha: fast boids POP (full alpha), resting boids FADE.
-    // globalAlpha inside save/restore prevents bleeding into next boid.
     ctx.globalAlpha = 0.45 + 0.55 * Math.min(1, b.speed() / MAX_SPEED);
     ctx.drawImage(
       sprites[b.hueIdx],
-      -TRIANGLE_SIZE, -TRIANGLE_SIZE,
-      TRIANGLE_SIZE * 2, TRIANGLE_SIZE * 2
+      -half, -half,
+      span, span
     );
     ctx.restore();
   }
