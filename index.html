@@ -25,10 +25,104 @@
   canvas {
     display: block;
   }
+  /* ============================================================
+     HUD — fixed top-right panel for live tuning.
+     Backdrop-blurred dark glass so the simulation stays readable
+     underneath. Mono font keeps slider labels aligned.
+     ============================================================ */
+  #hud {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    width: 220px;
+    padding: 12px;
+    background: rgba(10, 12, 20, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
+    font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace;
+    color: #cfd6e4;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    z-index: 100;
+    user-select: none;
+    cursor: default;
+    box-sizing: border-box;
+  }
+  #hud .hud-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    gap: 8px;
+  }
+  #hud .hud-row label {
+    flex: 0 0 38px;
+    color: rgba(207, 214, 228, 0.85);
+  }
+  #hud .hud-row input[type=range] {
+    flex: 1;
+    min-width: 0;
+  }
+  #hud .hud-row .val {
+    flex: 0 0 34px;
+    text-align: right;
+    color: #cfd6e4;
+  }
+  #hud .hud-meta {
+    margin-bottom: 0;
+  }
+  #hud .hud-meta > span:first-child {
+    color: rgba(207, 214, 228, 0.55);
+    flex: 1;
+  }
+  #hud .hud-divider {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 8px 0;
+  }
+  /* Range track + thumb — same look in webkit + firefox. */
+  #hud input[type=range] {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 2px;
+    outline: none;
+    margin: 0;
+  }
+  #hud input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #cfd6e4;
+    border: 0;
+    cursor: pointer;
+  }
+  #hud input[type=range]::-moz-range-thumb {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #cfd6e4;
+    border: 0;
+    cursor: pointer;
+  }
 </style>
 </head>
 <body>
 <canvas id="stage"></canvas>
+<div id="hud">
+  <div class="hud-row"><label>Sep</label><input type="range" id="s-wSep" min="0" max="3" step="0.05"><span class="val" id="v-wSep">—</span></div>
+  <div class="hud-row"><label>Ali</label><input type="range" id="s-wAli" min="0" max="2" step="0.05"><span class="val" id="v-wAli">—</span></div>
+  <div class="hud-row"><label>Coh</label><input type="range" id="s-wCoh" min="0" max="1" step="0.05"><span class="val" id="v-wCoh">—</span></div>
+  <div class="hud-row"><label>Flee</label><input type="range" id="s-wFlee" min="0" max="10" step="0.05"><span class="val" id="v-wFlee">—</span></div>
+  <div class="hud-row"><label>Wander</label><input type="range" id="s-wWander" min="0" max="1" step="0.05"><span class="val" id="v-wWander">—</span></div>
+  <div class="hud-row"><label>Preds</label><input type="range" id="s-predatorRatio" min="0" max="0.3" step="0.005"><span class="val" id="v-predatorRatio">—</span></div>
+  <div class="hud-divider"></div>
+  <div class="hud-row hud-meta"><span>FPS</span><span id="fps">—</span></div>
+  <div class="hud-row hud-meta"><span>Boids</span><span id="boid-count">—</span></div>
+</div>
 <script>
 'use strict';
 
@@ -75,10 +169,9 @@ const PALETTE = [
   '#ff8c00', // 9 orange  (predator flank)
 ];
 
-// Mutable tuning — kept here, not in `params`, because the user-facing
-// HUD wants the FIRST commit (Feature A) to be standalone; this commit
-// (Feature B) is co-located with `params` for the next commit. See
-// (future commit) for the live HUD that mutates these in place.
+// Mutable tuning — HUD sliders mutate these in place. Bounds/geometry
+// constants stay as `const` above because resizing the radii would also
+// require rebuilding the spatial hash and are out of scope for the HUD.
 const params = {
   wSep:          1.6,   // separation weight
   wAli:          0.95,  // alignment  weight
@@ -95,7 +188,6 @@ const params = {
 // early-warning perimeter.
 const PREDATOR_DETECT_RADIUS = 90;   // predator scans prey inside this radius
 const PREY_FLEE_RADIUS       = 110;  // prey starts fleeing predator inside this radius
-
 
 
 // =====================================================================
@@ -285,7 +377,7 @@ class Boid {
 
     // Alignment — Reynolds steer:
     //   desired = normalize(avgVel) * MAX_SPEED
-    //   steer  += (desired - thisVel) * params.wAli
+    //   steer  += (desired - thisVel) * wAli
     if (aliN > 0) {
       const avgVx  = aliX / aliN;
       const avgVy  = aliY / aliN;
@@ -398,7 +490,6 @@ class Boid {
   }
 }
 
-
 // Scalar speed — magnitude of the velocity vector. The renderer maps
 // this to globalAlpha so boids at high speed display with high alpha
 // (POP) and boids at rest display with low alpha (FADE) — gives an
@@ -447,6 +538,24 @@ class FlockSim {
       const b = this.boids[i];
       b.x = (b.x + W) % W;
       b.y = (b.y + H) % H;
+    }
+  }
+
+  // Rebuild the boid array using the *current* params (BOID_COUNT +
+  // params.predatorRatio) at the current viewport size. Used when the
+  // predatorRatio slider changes — boid species are decided at
+  // construction time, so a population shift requires respawn.
+  respawn() {
+    const count = BOID_COUNT;
+    this.boids.length = 0;
+    this.hash.clear();
+    this.hash.resize(this.W, this.H);
+    for (let i = 0; i < count; i++) {
+      const isPredator = Math.random() < params.predatorRatio;
+      const hueIdx     = isPredator ? 8 + (i % 2) : i % 8;
+      this.boids.push(
+        new Boid(i, Math.random() * this.W, Math.random() * this.H, hueIdx, isPredator)
+      );
     }
   }
 
@@ -644,6 +753,66 @@ canvas.addEventListener('mouseleave', function () {
   mouse = null;
 });
 
+// =====================================================================
+// HUD wiring — sliders mutate `params` in place; FPS readout samples
+// the rolling 60-frame delta time and redraws the value every 500ms.
+// =====================================================================
+const hudControls = [
+  { id: 's-wSep',          param: 'wSep',          digits: 2 },
+  { id: 's-wAli',          param: 'wAli',          digits: 2 },
+  { id: 's-wCoh',          param: 'wCoh',          digits: 2 },
+  { id: 's-wFlee',         param: 'wFlee',         digits: 2 },
+  { id: 's-wWander',       param: 'wWander',       digits: 2 },
+  { id: 's-predatorRatio', param: 'predatorRatio', digits: 2 },
+];
+for (let i = 0; i < hudControls.length; i++) {
+  const cfg    = hudControls[i];
+  const slider = document.getElementById(cfg.id);
+  const label  = document.getElementById('v-' + cfg.param);
+  slider.value = params[cfg.param];
+  label.textContent = params[cfg.param].toFixed(cfg.digits);
+  slider.addEventListener('input', function () {
+    const v = parseFloat(slider.value);
+    params[cfg.param] = v;
+    label.textContent = v.toFixed(cfg.digits);
+    // Predator ratio decides species at construction time, so a
+    // slider change rebuilds the flock at the current viewport.
+    // Other params are runtime weights — no rebuild required.
+    if (cfg.param === 'predatorRatio' && sim) {
+      sim.respawn();
+      document.getElementById('boid-count').textContent = sim.boids.length;
+    }
+  });
+}
+document.getElementById('boid-count').textContent = sim.boids.length;
+
+// FPS state — push frame dt into a 60-slot ring, redraw the displayed
+// value twice a second so the readout feels live without thrashing DOM.
+const fpsSamples   = new Float32Array(60);
+let fpsWriteIdx    = 0;
+let fpsFilled      = 0;
+let lastFrameT     = performance.now();
+let lastFpsDispT   = lastFrameT;
+const fpsEl        = document.getElementById('fps');
+
+function pushFrameSample(now) {
+  const dt = now - lastFrameT;
+  lastFrameT = now;
+  fpsSamples[fpsWriteIdx] = dt;
+  fpsWriteIdx = (fpsWriteIdx + 1) % fpsSamples.length;
+  if (fpsFilled < fpsSamples.length) fpsFilled++;
+}
+
+function maybeUpdateFpsDisplay(now) {
+  if (now - lastFpsDispT < 500) return;
+  lastFpsDispT = now;
+  if (fpsFilled === 0) return;
+  let sum = 0;
+  for (let i = 0; i < fpsFilled; i++) sum += fpsSamples[i];
+  const avg = sum / fpsFilled;
+  fpsEl.textContent = avg > 0 ? Math.round(1000 / avg) : 0;
+}
+
 function loop() {
   if (!document.hidden) {
     requestAnimationFrame(loop);
@@ -656,6 +825,9 @@ function loop() {
 }
 
 function loopTick() {
+  const now = performance.now();
+  pushFrameSample(now);
+  maybeUpdateFpsDisplay(now);
 
   // 1. trail fade — paint a translucent background-color rect; older
   //    frames decay by TRAIL_FADE_ALPHA per cycle, producing motion
@@ -670,12 +842,13 @@ function loopTick() {
   // 3. draw every boid — outlined triangles whose halo is baked into
   //    the sprite via shadowBlur.  Source-over so silhouettes always
   //    read and the palette is preserved at every cluster density.
-  //    Speed → alpha: fast boids POP, resting boids FADE.
+  //    globalAlpha is set inside save/restore so a fast-moving boid
+  //    doesn't bleed its high alpha into the next slow one.
   // Predators draw 1.4× larger than prey so the eye distinguishes the
   // two species by silhouette at a glance — color hue alone isn't enough
   // at small sprite sizes against a chromatic prey palette.
-  const PREDATOR_SCALE  = 1.4;
-  const SIZE_HALF_PRED  = TRIANGLE_SIZE * PREDATOR_SCALE;
+  const PREDATOR_SCALE = 1.4;
+  const SIZE_HALF_PRED = TRIANGLE_SIZE * PREDATOR_SCALE;
 
   const boids = sim.boids;
   ctx.globalCompositeOperation = 'source-over';
