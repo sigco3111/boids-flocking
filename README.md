@@ -8,11 +8,11 @@
 
 ## 🎬 라이브 데모 (Live Demo)
 
-> **👉 [https://boids-flocking-two.vercel.app/](https://boids-flocking-two.vercel.app/)** — 브라우저에서 바로 실행 (60fps · Canvas 2D)
+> **👉 [https://sigco3111.github.io/boids-flocking/](https://sigco3111.github.io/boids-flocking/)** — 브라우저에서 바로 실행 (60fps · Canvas 2D)
 
 | | |
 |---|---|
-| ![Demo](https://img.shields.io/badge/Live-Demo-7C3AED?style=for-the-badge&logo=vercel&logoColor=white) | [![Repo](https://img.shields.io/badge/GitHub-sigco3111%2Fboids--flocking-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/sigco3111/boids-flocking) |
+| ![Demo](https://img.shields.io/badge/Live-Demo-222222?style=for-the-badge&logo=githubpages&logoColor=white) | [![Repo](https://img.shields.io/badge/GitHub-sigco3111%2Fboids--flocking-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/sigco3111/boids-flocking) |
 | ![Status](https://img.shields.io/badge/Status-Live-22C55E?style=flat-square) | ![Stack](https://img.shields.io/badge/Stack-Canvas_2D-F7DF1E?style=flat-square&logo=javascript&logoColor=black) |
 | ![License](https://img.shields.io/badge/License-MIT-F1C40F?style=flat-square) | ![Deps](https://img.shields.io/badge/Dependencies-0-9CA3AF?style=flat-square) |
 
@@ -88,7 +88,7 @@ python3 -m http.server 8000
 
 ### 방법 2: 라이브 데모
 별도 설치 없이 바로 확인:
-👉 **https://boids-flocking-two.vercel.app/**
+👉 **https://sigco3111.github.io/boids-flocking/**
 
 ---
 
@@ -161,7 +161,7 @@ const CONFIG = {
 - [x] **v0.1** — Boids 3규칙 (Separation / Alignment / Cohesion) + Spatial Hash Grid
 - [x] **v0.2** — Fleeing 4번째 규칙 (마우스 포식자) + UI 폴리시
 - [x] **v0.3** — 색상 그라데이션 + HUD + 컨트롤 가이드
-- [x] **v1.0** — Vercel 배포 + 라이브 데모 + README 다층 구조화 ✅
+- [x] **v1.0** — GitHub Pages 배포 + 라이브 데모 + README 다층 구조화 ✅
 - [ ] **v1.1 (예정)** — 3D 모드 (Three.js 전환, 깊이감 있는 떼 비행)
 - [ ] **v1.2 (예정)** — 환경 장애물 (지형 · 먹이 · 다른 종과의 경쟁)
 - [ ] **v2.0 (예정)** — 개체 간 통신 시뮬레이션 (음파 · 비주얼 큐)
@@ -232,7 +232,7 @@ python3 -m http.server 8000
 # → http://localhost:8000
 ```
 
-Or just open the live demo: **https://boids-flocking-two.vercel.app/**
+Or just open the live demo: **https://sigco3111.github.io/boids-flocking/**
 
 ### Stack
 
@@ -248,7 +248,7 @@ Or just open the live demo: **https://boids-flocking-two.vercel.app/**
 - [x] **v0.1** — 3 Boids rules + Spatial Hash Grid
 - [x] **v0.2** — Fleeing 4th rule (mouse) + UI polish
 - [x] **v0.3** — Color gradient + HUD + control guide
-- [x] **v1.0** — Vercel deploy + live demo + multi-layer README
+- [x] **v1.0** — GitHub Pages deploy + live demo + multi-layer README
 - [ ] **v1.1 (planned)** — 3D mode (Three.js port for depth)
 - [ ] **v1.2 (planned)** — Environment obstacles (terrain · food · competing species)
 - [ ] **v2.0 (planned)** — Inter-agent communication (sound waves · visual cues)
